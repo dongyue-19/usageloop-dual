@@ -125,6 +125,8 @@ class DualUsageCard(QFrame):
         weekly.layout().addLayout(detect_row)
         body.addWidget(self.usage.allowance)
         body.addWidget(self.usage.banked)
+        if is_agy:
+            self.usage.banked.hide()
         body.addStretch(1)
 
         footer = QHBoxLayout()

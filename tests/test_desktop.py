@@ -460,6 +460,8 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(50, agy_usage.metrics["five_hour"][2].value())
         self.assertEqual(60, agy_usage.metrics["weekly"][2].value())
         self.assertEqual("Not reported", agy_usage.reset_count.text())
+        self.assertTrue(agy_usage.banked.isHidden())
+        self.assertFalse(window.overview_cards["codex"].usage.banked.isHidden())
         self.assertIn("Antigravity", window.combined_window.bar.accessibleName())
         self.assertEqual(63, window.combined_window.bar.value())
 

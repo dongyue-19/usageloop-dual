@@ -278,7 +278,7 @@ ZH_CN = {
     "Customize individual days": "按天自定义",
     "Dashboard": "概览",
     "Wake Antigravity Gemini windows": "唤醒 Antigravity Gemini 窗口",
-    "Uses gemini-4-hydrogen-medium only. Other Antigravity models are disabled.": "仅使用 gemini-4-hydrogen-medium，其他 Antigravity 模型已禁用。",
+    "Uses lightweight Antigravity Gemini models only. Higher-cost models and API key billing are skipped.": "仅使用轻量级 Antigravity Gemini 模型，自动跳过高成本模型与 API Key 计费模式。",
     "Antigravity automatic starts": "Antigravity 自动启动",
     "Turn Antigravity Gemini automatic starts on or off": "开启或关闭 Antigravity Gemini 自动启动",
     "for Codex & Antigravity": "适用于 Codex & Antigravity",

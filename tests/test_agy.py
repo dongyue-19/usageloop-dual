@@ -6,19 +6,27 @@ from pathlib import Path
 
 from sentinel.agy import (
     AGY_MODEL,
+    AGY_SESSION_SETTINGS_OVERRIDE,
+    AgyBillingModeError,
     AgyBucket,
     AgyGroupState,
     AgyModel,
+    AgyModelUnavailableError,
+    AgyQueryError,
     AgyRuntime,
     AgyUsageReport,
+    agy_model_effort,
+    check_plan_billing_safety,
     group_to_snapshot,
     parse_stream_events,
     parse_usage_payload,
     require_fixed_model,
+    select_trigger_model,
 )
-from sentinel.agy_runtime import AgyOperationRunner, _state_from_snapshot
+from sentinel.agy_runtime import AgyOperationRunner, AgyProvider, _state_from_snapshot
 from sentinel.agy_activity import read_agy_activity
 from sentinel.classifier import Classification
+from sentinel.history import SafeHistory
 
 
 def runtime() -> AgyRuntime:
@@ -126,6 +134,45 @@ class AgyUsageParsingTests(unittest.TestCase):
         self.assertEqual(require_fixed_model(models).model_id, AGY_MODEL)
         with self.assertRaises(Exception):
             require_fixed_model((AgyModel("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),))
+
+    def test_select_trigger_model_prefers_lightweight_order_and_rejects_heavy_models(self):
+        full_catalog = (
+            AgyModel("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            AgyModel("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+            AgyModel("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+            AgyModel("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+            AgyModel("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+        )
+        chosen = select_trigger_model(full_catalog)
+        self.assertEqual("gemini-4-hydrogen-low", chosen.model_id)
+        self.assertEqual("low", agy_model_effort(chosen.model_id))
+
+        enterprise_flash_only = (
+            AgyModel("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+            AgyModel("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"),
+            AgyModel("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+        )
+        self.assertEqual("gemini-3.8-flash-low", select_trigger_model(enterprise_flash_only).model_id)
+
+        heavy_only = (
+            AgyModel("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            AgyModel("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+            AgyModel("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+            AgyModel("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+            AgyModel("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+        )
+        with self.assertRaises(AgyModelUnavailableError):
+            select_trigger_model(heavy_only)
+
+    def test_parses_additional_groups_without_affecting_gemini_state(self):
+        payload = usage_payload()
+        payload["command"]["data"]["groups"][1]["buckets"].append(
+            {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 1.0}
+        )
+        report = parse_usage_payload(payload, observed_at=1.0, runtime=runtime())
+        self.assertIn("Gemini Models", report.groups)
+        self.assertIn("Claude and GPT models", report.groups)
+        self.assertEqual("NOT_STARTED", report.groups["Claude and GPT models"].state)
 
 
 class AgyClassificationTests(unittest.TestCase):
@@ -255,12 +302,21 @@ class FakeProcess:
 class AgyHeadlessRunnerTests(unittest.TestCase):
     def test_fixed_model_hidden_flags_and_devnull(self):
         with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            gemini_root = root / ".gemini"
             calls = []
             def fake_popen(args, **kwargs):
                 calls.append((args, kwargs))
                 return FakeProcess()
             with patch("sentinel.agy.subprocess.Popen", side_effect=fake_popen):
-                runner = AgyHeadlessRunner(runtime(), Path(directory), clock=lambda: 100.0)
+                runner = AgyHeadlessRunner(
+                    runtime(),
+                    workspace,
+                    clock=lambda: 100.0,
+                    env={"PATH": "test", "GEMINI_API_KEY": "secret-byok", "GOOGLE_API_KEY": "secret-google"},
+                    gemini_root=gemini_root,
+                )
                 result = runner.run()
         self.assertTrue(result.request_possibly_sent)
         self.assertEqual(result.terminal_outcome, "headless_success")
@@ -268,17 +324,129 @@ class AgyHeadlessRunnerTests(unittest.TestCase):
         args, kwargs = calls[0]
         self.assertIn("--model", args)
         self.assertEqual(args[args.index("--model") + 1], AGY_MODEL)
+        self.assertIn("--settings", args)
+        self.assertEqual(args[args.index("--settings") + 1], AGY_SESSION_SETTINGS_OVERRIDE)
         self.assertIn("stream-json", args)
         self.assertNotIn("--dangerously-skip-permissions", args)
+        self.assertNotIn("GEMINI_API_KEY", kwargs["env"])
+        self.assertNotIn("GOOGLE_API_KEY", kwargs["env"])
         self.assertEqual(kwargs["stdin"], __import__("subprocess").DEVNULL)
         self.assertEqual(kwargs["shell"], False)
-        self.assertEqual(kwargs["cwd"], directory)
+        self.assertEqual(kwargs["cwd"], str(workspace))
+
+    def test_byok_or_adc_blocks_headless_runner_before_spawning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cli_dir = root / ".gemini" / "antigravity-cli"
+            cli_dir.mkdir(parents=True)
+            (cli_dir / "settings.json").write_text(
+                json.dumps({"modelProvider": "gemini"}), encoding="utf-8-sig"
+            )
+            with self.assertRaises(AgyBillingModeError):
+                check_plan_billing_safety(env={}, gemini_root=root / ".gemini")
+
+            started = False
+            def mark_starting():
+                nonlocal started
+                started = True
+
+            with patch("sentinel.agy.subprocess.Popen") as popen:
+                runner = AgyHeadlessRunner(
+                    runtime(),
+                    root / "workspace",
+                    env={},
+                    gemini_root=root / ".gemini",
+                )
+                result = runner.run(on_request_starting=mark_starting)
+            popen.assert_not_called()
+            self.assertFalse(started)
+            self.assertFalse(result.request_possibly_sent)
+            self.assertEqual("byok_billing_blocked", result.terminal_outcome)
+
+        with self.assertRaises(AgyBillingModeError):
+            check_plan_billing_safety(env={"AGY_ADC_AUTH": "true"}, gemini_root=Path(directory))
 
     def test_nonempty_workspace_sends_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "user-file"
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            path = workspace / "user-file"
             path.write_text("do not touch", encoding="utf-8")
-            runner = AgyHeadlessRunner(runtime(), Path(directory))
+            runner = AgyHeadlessRunner(runtime(), workspace, env={}, gemini_root=root / ".gemini")
             result = runner.run()
         self.assertFalse(result.request_possibly_sent)
         self.assertEqual(result.terminal_outcome, "workspace_unavailable")
+
+
+class AgyProviderRuntimeTests(unittest.TestCase):
+    def test_hot_install_and_upgrade_recover_without_recreating_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            history = SafeHistory(root / "agy.jsonl")
+            exe_path = root / "agy.exe"
+            found: list[Path | None] = [None]
+            read_calls: list[str] = []
+
+            def finder() -> Path | None:
+                return found[0]
+
+            def reader(executable: Path, *, cwd: Path | None = None) -> AgyRuntime:
+                version = executable.read_text(encoding="utf-8").strip()
+                read_calls.append(version)
+                if version == "timeout":
+                    raise AgyQueryError("timed out")
+                return AgyRuntime(executable, version, "test")
+
+            provider = AgyProvider(
+                history=history,
+                executable_finder=finder,
+                runtime_reader=reader,
+                gemini_root=root / ".gemini",
+            )
+            missing = provider.detect()
+            self.assertFalse(missing.installed)
+            self.assertIn("not found", missing.detail)
+
+            # Simulate transient --version timeout right after install, then recovery.
+            exe_path.write_text("timeout", encoding="utf-8")
+            found[0] = exe_path
+            transient = provider.detect()
+            self.assertFalse(transient.installed)
+
+            exe_path.write_text("1.5.30", encoding="utf-8")
+            installed = provider.detect()
+            self.assertTrue(installed.installed)
+            self.assertIn("1.5.30", installed.runtime_identity)
+            # Second detect with unchanged file stats does not re-run `agy --version`.
+            provider.detect()
+            self.assertEqual(["timeout", "1.5.30"], read_calls)
+
+            # Simulate `agy update` modifying the binary on disk.
+            exe_path.write_text("1.5.31-upgraded", encoding="utf-8")
+            upgraded = provider.detect()
+            self.assertTrue(upgraded.installed)
+            self.assertIn("1.5.31-upgraded", upgraded.runtime_identity)
+            self.assertEqual(["timeout", "1.5.30", "1.5.31-upgraded"], read_calls)
+
+    def test_preflight_timeout_attaches_retryable_compatibility_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            history = SafeHistory(root / "agy.jsonl")
+            runner = AgyOperationRunner(
+                runtime(),
+                history,
+                root / "workspace",
+                sleep=lambda _: None,
+                gemini_root=root / ".gemini",
+            )
+            with patch(
+                "sentinel.agy_runtime.list_models",
+                side_effect=AgyQueryError("The Antigravity CLI query timed out."),
+            ):
+                result = runner.run("rollover")
+        self.assertEqual("PREFLIGHT_FAILED", result.outcome)
+        self.assertFalse(result.request_possibly_sent)
+        self.assertIsNotNone(result.preflight_failure)
+        self.assertEqual("agy_usage_unavailable", result.preflight_failure.failure_category)
+        self.assertEqual("model_catalog", result.preflight_failure.failure_stage)

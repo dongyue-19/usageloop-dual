@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
 from .quota import QuotaSnapshot, QuotaWindow
 from .trigger import TriggerDescription, TriggerRunResult
@@ -18,6 +18,34 @@ from .trigger import TriggerDescription, TriggerRunResult
 
 AGY_GROUP_NAME = "Gemini Models"
 AGY_MODEL = "gemini-4-hydrogen-medium"
+AGY_TRIGGER_MODEL_PREFERENCE = (
+    "gemini-4-hydrogen-low",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-helix-low",
+    "gemini-4-helix-medium",
+    "gemini-3.8-flash-low",
+    "gemini-3.8-flash-medium",
+    "gemini-3.7-flash-low",
+    "gemini-3.7-flash-medium",
+    "gemini-3.6-flash-low",
+    "gemini-3.6-flash-medium",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+)
+AGY_SESSION_SETTINGS_OVERRIDE = '{"modelProvider":"","useG1Credits":false}'
+_BYOK_ENV_KEYS = (
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GEMINI_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+)
+_ADC_TRUTHY_ENV_KEYS = (
+    "AGY_ADC_AUTH",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GENAI_USE_ENTERPRISE",
+)
 AGY_PROMPT = (
     "Reply with exactly: OK. Do not use tools, read or write files, run commands, "
     "browse the web, or modify anything."
@@ -62,8 +90,22 @@ class AgyProtocolError(AgyError):
 
 
 class AgyModelUnavailableError(AgyError):
-    def __init__(self, detail: str = f"{AGY_MODEL} is not available in `agy models`."):
+    def __init__(
+        self,
+        detail: str = "No supported lightweight Antigravity Gemini trigger model is available in `agy models`.",
+    ):
         super().__init__("agy_model_unavailable", detail)
+
+
+class AgyBillingModeError(AgyError):
+    def __init__(
+        self,
+        detail: str = (
+            "Antigravity CLI is configured for API key or cloud ADC billing (BYOK/ADC), "
+            "so automatic plan window starts are paused."
+        ),
+    ):
+        super().__init__("agy_byok_active", detail)
 
 
 @dataclass(frozen=True)
@@ -123,6 +165,7 @@ class AgyUsageReport:
     runtime: AgyRuntime
     gemini: AgyGroupState
     raw: dict[str, Any]
+    groups: dict[str, AgyGroupState] | None = None
 
 
 @dataclass(frozen=True)
@@ -178,6 +221,64 @@ def find_agy_executable(
     return None
 
 
+def _is_truthy_env(value: str | None) -> bool:
+    return isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _sanitized_child_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    child_env = dict(os.environ if env is None else env)
+    for key in _BYOK_ENV_KEYS:
+        child_env.pop(key, None)
+    child_env.setdefault("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+    child_env.setdefault("NO_COLOR", "1")
+    return child_env
+
+
+def check_plan_billing_safety(
+    *,
+    env: Mapping[str, str] | None = None,
+    gemini_root: Path | None = None,
+) -> None:
+    """Fail closed when CLI settings or environment route requests to BYOK or ADC billing."""
+    source_env = os.environ if env is None else env
+    for key in _ADC_TRUTHY_ENV_KEYS:
+        if _is_truthy_env(source_env.get(key)):
+            raise AgyBillingModeError(
+                f"Antigravity CLI has {key} enabled; automatic plan window starts are paused."
+            )
+    root = gemini_root or (Path.home() / ".gemini")
+    cli_settings_path = root / "antigravity-cli" / "settings.json"
+    if cli_settings_path.exists():
+        try:
+            cli_settings = json.loads(cli_settings_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AgyBillingModeError(
+                "Antigravity CLI settings.json could not be verified safely before starting a window."
+            ) from exc
+        if not isinstance(cli_settings, dict):
+            raise AgyBillingModeError(
+                "Antigravity CLI settings.json has an unexpected format; automatic plan window starts are paused."
+            )
+        model_provider = cli_settings.get("modelProvider")
+        if isinstance(model_provider, str) and model_provider.strip():
+            raise AgyBillingModeError(
+                f"Antigravity CLI modelProvider is set to '{model_provider.strip()}' (BYOK mode); "
+                "automatic plan window starts are paused to avoid API charges."
+            )
+    app_config_path = root / "config" / "config.json"
+    if app_config_path.exists():
+        try:
+            app_config = json.loads(app_config_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            app_config = None
+        if isinstance(app_config, dict):
+            user_settings = app_config.get("userSettings")
+            if isinstance(user_settings, dict) and user_settings.get("enableAdc") is True:
+                raise AgyBillingModeError(
+                    "Antigravity ADC authentication is enabled in config.json; automatic plan window starts are paused."
+                )
+
+
 def _bounded_run(
     arguments: list[str],
     *,
@@ -185,9 +286,7 @@ def _bounded_run(
     cwd: Path,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    child_env = dict(os.environ if env is None else env)
-    child_env.setdefault("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-    child_env.setdefault("NO_COLOR", "1")
+    child_env = _sanitized_child_env(env)
     try:
         return subprocess.run(
             arguments,
@@ -255,11 +354,28 @@ def list_models(runtime: AgyRuntime, *, timeout: float = 60.0, cwd: Path | None 
     return tuple(models)
 
 
-def require_fixed_model(models: tuple[AgyModel, ...]) -> AgyModel:
-    matches = [item for item in models if item.model_id == AGY_MODEL]
-    if len(matches) != 1:
-        raise AgyModelUnavailableError()
-    return matches[0]
+def agy_model_effort(model_id: str) -> str:
+    lowered = model_id.strip().lower()
+    if lowered.endswith("-medium"):
+        return "medium"
+    if lowered.endswith("-low") or lowered.endswith("-lite"):
+        return "low"
+    return "low"
+
+
+def select_trigger_model(models: Sequence[AgyModel]) -> AgyModel:
+    """Pick the lowest-cost reviewed Gemini trigger model; never fall back to heavy models."""
+    for candidate_id in AGY_TRIGGER_MODEL_PREFERENCE:
+        matches = [item for item in models if item.model_id == candidate_id]
+        if len(matches) > 1:
+            raise AgyModelUnavailableError(f"Duplicate `{candidate_id}` entries appeared in `agy models`.")
+        if len(matches) == 1:
+            return matches[0]
+    raise AgyModelUnavailableError()
+
+
+def require_fixed_model(models: Sequence[AgyModel]) -> AgyModel:
+    return select_trigger_model(models)
 
 
 def _as_fraction(value: Any) -> float | None:
@@ -321,6 +437,78 @@ def _parse_bucket(raw: Any) -> AgyBucket | None:
     )
 
 
+def _parse_group_state(
+    group: dict[str, Any],
+    *,
+    observed_at: float,
+    strict: bool,
+) -> AgyGroupState | None:
+    group_name = group.get("name")
+    if not isinstance(group_name, str) or not group_name.strip():
+        return None
+    raw_buckets = group.get("buckets")
+    if not isinstance(raw_buckets, list):
+        if strict:
+            raise AgyProtocolError(f"The {group_name} group has no buckets array.")
+        return None
+    buckets = [bucket for raw in raw_buckets if (bucket := _parse_bucket(raw)) is not None]
+    five_hour = None
+    weekly = None
+    for bucket in buckets:
+        window = (bucket.window or "").strip().casefold()
+        name = (bucket.name or "").strip().casefold()
+        if window == "5h" or "five hour" in name:
+            if five_hour is not None:
+                if strict:
+                    raise AgyProtocolError(f"The {group_name} group has multiple five-hour buckets.")
+                return None
+            five_hour = bucket
+        elif window == "weekly" or "weekly" in name:
+            if weekly is not None:
+                if strict:
+                    raise AgyProtocolError(f"The {group_name} group has multiple weekly buckets.")
+                return None
+            weekly = bucket
+    if weekly is None:
+        if strict:
+            raise AgyProtocolError(f"The {group_name} group has no weekly bucket.")
+        return None
+    if weekly.remaining_fraction is None:
+        if strict:
+            raise AgyProtocolError(f"The {group_name} weekly bucket has no remaining fraction.")
+        return None
+    if weekly.used_percent is not None and weekly.used_percent >= 99:
+        state = "WEEKLY_PROTECTED"
+        reason = f"{group_name} weekly allowance reached the safety threshold."
+    elif five_hour is None:
+        state = "NOT_STARTED"
+        reason = f"{group_name} has no five-hour bucket yet."
+    elif five_hour.remaining_fraction is None:
+        state = "UNKNOWN"
+        reason = f"The {group_name} five-hour bucket has no remaining fraction."
+    elif five_hour.reset_at is None:
+        state = "NOT_STARTED" if five_hour.remaining_fraction >= 0.999 else "UNKNOWN"
+        reason = f"{group_name} reports no active five-hour reset time."
+    elif five_hour.reset_at <= observed_at:
+        state = "EXPIRED"
+        reason = f"The {group_name} five-hour reset time has passed."
+    elif (five_hour.used_percent or 0) >= 100 or five_hour.remaining_fraction <= 0:
+        state = "EXHAUSTED"
+        reason = f"{group_name} reports its five-hour allowance as exhausted."
+    else:
+        state = "ACTIVE"
+        reason = f"{group_name} has an active five-hour window."
+    return AgyGroupState(
+        name=group_name,
+        description=group.get("description") if isinstance(group.get("description"), str) else None,
+        five_hour=five_hour,
+        weekly=weekly,
+        state=state,
+        reason=reason,
+        observed_at=observed_at,
+    )
+
+
 def parse_usage_payload(payload: Any, *, observed_at: float, runtime: AgyRuntime) -> AgyUsageReport:
     if not isinstance(payload, dict):
         raise AgyProtocolError("The Antigravity usage response is not a JSON object.")
@@ -340,59 +528,16 @@ def parse_usage_payload(payload: Any, *, observed_at: float, runtime: AgyRuntime
     ]
     if len(candidates) != 1:
         raise AgyProtocolError("The Antigravity usage response did not contain exactly one Gemini Models group.")
-    group = candidates[0]
-    raw_buckets = group.get("buckets")
-    if not isinstance(raw_buckets, list):
-        raise AgyProtocolError("The Gemini Models group has no buckets array.")
-    buckets = [bucket for raw in raw_buckets if (bucket := _parse_bucket(raw)) is not None]
-    five_hour = None
-    weekly = None
-    for bucket in buckets:
-        window = (bucket.window or "").strip().casefold()
-        name = (bucket.name or "").strip().casefold()
-        if window == "5h" or "five hour" in name:
-            if five_hour is not None:
-                raise AgyProtocolError("The Gemini Models group has multiple five-hour buckets.")
-            five_hour = bucket
-        elif window == "weekly" or "weekly" in name:
-            if weekly is not None:
-                raise AgyProtocolError("The Gemini Models group has multiple weekly buckets.")
-            weekly = bucket
-    if weekly is None:
-        raise AgyProtocolError("The Gemini Models group has no weekly bucket.")
-    if weekly.remaining_fraction is None:
-        raise AgyProtocolError("The Gemini Models weekly bucket has no remaining fraction.")
-    if weekly.used_percent is not None and weekly.used_percent >= 99:
-        state = "WEEKLY_PROTECTED"
-        reason = "Gemini Models weekly allowance reached the safety threshold."
-    elif five_hour is None:
-        state = "NOT_STARTED"
-        reason = "Gemini Models has no five-hour bucket yet."
-    elif five_hour.remaining_fraction is None:
-        state = "UNKNOWN"
-        reason = "The Gemini Models five-hour bucket has no remaining fraction."
-    elif five_hour.reset_at is None:
-        state = "NOT_STARTED" if five_hour.remaining_fraction >= 0.999 else "UNKNOWN"
-        reason = "Gemini Models reports no active five-hour reset time."
-    elif five_hour.reset_at <= observed_at:
-        state = "EXPIRED"
-        reason = "The Gemini Models five-hour reset time has passed."
-    elif (five_hour.used_percent or 0) >= 100 or five_hour.remaining_fraction <= 0:
-        state = "EXHAUSTED"
-        reason = "Gemini Models reports its five-hour allowance as exhausted."
-    else:
-        state = "ACTIVE"
-        reason = "Gemini Models has an active five-hour window."
-    gemini = AgyGroupState(
-        name=group["name"],
-        description=group.get("description") if isinstance(group.get("description"), str) else None,
-        five_hour=five_hour,
-        weekly=weekly,
-        state=state,
-        reason=reason,
-        observed_at=observed_at,
-    )
-    return AgyUsageReport(observed_at, runtime, gemini, payload)
+    gemini = _parse_group_state(candidates[0], observed_at=observed_at, strict=True)
+    assert gemini is not None
+    parsed_groups: dict[str, AgyGroupState] = {gemini.name: gemini}
+    for raw_group in groups:
+        if not isinstance(raw_group, dict) or raw_group is candidates[0]:
+            continue
+        parsed = _parse_group_state(raw_group, observed_at=observed_at, strict=False)
+        if parsed is not None and parsed.name not in parsed_groups:
+            parsed_groups[parsed.name] = parsed
+    return AgyUsageReport(observed_at, runtime, gemini, payload, groups=parsed_groups)
 
 def read_usage(
     runtime: AgyRuntime,
@@ -539,18 +684,22 @@ class AgyHeadlessRunner:
         model: str = AGY_MODEL,
         clock: Callable[[], float] = time.time,
         timeout: float = AGY_COMMAND_TIMEOUT,
+        env: Mapping[str, str] | None = None,
+        gemini_root: Path | None = None,
     ):
         self.runtime = runtime
         self.workspace = workspace
         self.model = model
         self._clock = clock
         self.timeout = timeout
+        self._env = env
+        self._gemini_root = gemini_root
 
     def describe(self) -> TriggerDescription:
         return TriggerDescription(
             mechanism="agy_headless_stream_json",
             model=self.model,
-            reasoning_effort="medium",
+            reasoning_effort=agy_model_effort(self.model),
             prompt_characters=len(AGY_PROMPT),
         )
 
@@ -574,6 +723,10 @@ class AgyHeadlessRunner:
         on_request_starting: Callable[[], None] | None = None,
     ) -> AgyTriggerOutput:
         try:
+            check_plan_billing_safety(env=self._env, gemini_root=self._gemini_root)
+        except AgyBillingModeError:
+            return AgyTriggerOutput("byok_billing_blocked", False)
+        try:
             self.workspace.mkdir(parents=True, exist_ok=True)
             if self.workspace.is_symlink() or next(self.workspace.iterdir(), None) is not None:
                 return AgyTriggerOutput("workspace_unavailable", False)
@@ -594,13 +747,13 @@ class AgyHeadlessRunner:
             "--sandbox",
             "--model",
             self.model,
+            "--settings",
+            AGY_SESSION_SETTINGS_OVERRIDE,
             "--print-timeout",
             AGY_PRINT_TIMEOUT,
             "--disable-slash-commands",
         ]
-        env = dict(os.environ)
-        env.setdefault("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        env.setdefault("NO_COLOR", "1")
+        env = _sanitized_child_env(self._env)
         try:
             process = subprocess.Popen(
                 arguments,
