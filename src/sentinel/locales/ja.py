@@ -36,7 +36,7 @@ MESSAGES = {
     "A request may have reached {0}. No confirmed reset was saved; this attempt will not be retried.": "リクエストが {0} に届いた可能性があります。確認済みのリセット時刻は保存されていません。この試行は再実行されません。",
     "{0} confirmed a running five-hour reset clock after this start.": "{0} が起動後に有効な 5 時間枠を確認しました。",
     "Wake Antigravity Gemini windows": "Antigravity Gemini の時間枠を開始",
-    "Uses gemini-4-hydrogen-medium only. Other Antigravity models are disabled.": "gemini-4-hydrogen-medium のみを使用します。ほかの Antigravity モデルは無効です。",
+    "Uses lightweight Antigravity Gemini models only. Higher-cost models and API key billing are skipped.": "軽量な Antigravity Gemini モデルのみを使用します。高コストなモデルや API キー課金は使用しません。",
     "Antigravity automatic starts": "Antigravity の自動起動",
     "Turn Antigravity Gemini automatic starts on or off": "Antigravity Gemini の自動起動を切り替えます。",
     "Codex totals can arrive late or change after a check.": "Codex の集計は、反映が遅れたり確認後に変わったりすることがあります。",

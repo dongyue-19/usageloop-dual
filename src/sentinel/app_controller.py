@@ -30,7 +30,11 @@ RECOVERY_INITIAL_SECONDS = 60
 RECOVERY_MAX_SECONDS = 15 * 60
 COMPATIBILITY_RETRY_DELAYS = (60, 120, 300, 600, 900)
 COMPATIBILITY_EPISODE_SECONDS = 60 * 60
-TRANSIENT_COMPATIBILITY_FAILURES = frozenset({"app_server_unavailable", "app_server_timeout"})
+TRANSIENT_COMPATIBILITY_FAILURES = frozenset({
+    "app_server_unavailable",
+    "app_server_timeout",
+    "agy_usage_unavailable",
+})
 _LEGACY_START_ERROR = "The check stopped safely ({0}). Nothing was retried. See Settings for detail."
 _LEGACY_TRANSIENT_DETAILS = frozenset(
     template.format(category)
@@ -225,7 +229,7 @@ class ApplicationController:
         )
         previous_states = self.states
         if not enabled:
-            self._stop_compatibility_retries()
+            self._stop_compatibility_retries("codex")
         if self._save_settings(candidate):
             return True
         self.states = previous_states
@@ -244,7 +248,7 @@ class ApplicationController:
         )
         previous_states = self.states
         if not enabled:
-            self._stop_compatibility_retries()
+            self._stop_compatibility_retries("agy")
         if self._save_settings(candidate):
             return True
         self.states = previous_states
@@ -263,13 +267,14 @@ class ApplicationController:
         self.states = previous_states
         return False
 
-    def _stop_compatibility_retries(self) -> None:
+    def _stop_compatibility_retries(self, target_provider_id: str | None = None) -> None:
         self.states = {
             provider_id: (replace(state, status="Needs attention",
                                   detail="Read-only recovery stopped. Recheck Codex when ready.",
                                   compatibility_next_retry_at=None)
-                          if state.compatibility_next_retry_at is not None
-                          or (state.compatibility_incident_id and state.status == "Checking")
+                          if (target_provider_id is None or provider_id == target_provider_id)
+                          and (state.compatibility_next_retry_at is not None
+                               or (state.compatibility_incident_id and state.status == "Checking"))
                           else state)
             for provider_id, state in self.states.items()
         }

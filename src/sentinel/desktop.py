@@ -857,7 +857,9 @@ class MainWindow(QMainWindow):
         agy_copy = QVBoxLayout()
         agy_title = QLabel(tr("Wake Antigravity Gemini windows"))
         agy_title.setObjectName("secondaryMetric")
-        agy_hint = QLabel(tr("Uses gemini-4-hydrogen-medium only. Other Antigravity models are disabled."))
+        agy_hint = QLabel(
+            tr("Uses lightweight Antigravity Gemini models only. Higher-cost models and API key billing are skipped.")
+        )
         agy_hint.setProperty("muted", True)
         agy_hint.setWordWrap(True)
         agy_copy.addWidget(agy_title)
@@ -1350,6 +1352,48 @@ class MainWindow(QMainWindow):
         self.show_page(2)
         self.update_panel.start_model_support_check()
 
+    def _needs_recheck(self, provider_id: str) -> bool:
+        state = self.controller.states[provider_id]
+        settings = self.controller.settings
+        return state.installed and (
+            not state.automation_supported
+            or (provider_id in settings.checked_runtime_identities
+                and settings.compatible_runtime_identities.get(provider_id) != state.runtime_identity)
+        )
+
+    def _recheck_targets(self) -> list[str]:
+        states = self.controller.states
+        installed = [key for key in ("codex", "agy") if key in states and states[key].installed]
+        return [key for key in installed if self._needs_recheck(key)] or installed[:1]
+
+    def _refresh_recheck(self) -> None:
+        targets = self._recheck_targets()
+        checking = [key for key, action in self.active_operations.items() if action == "probe"]
+        self.recheck_dashboard_button.setVisible(any(
+            self._needs_recheck(key) and key in self.controller.settings.checked_runtime_identities
+            for key in targets
+        ))
+        names = {"codex": "Codex", "agy": "Antigravity"}
+        label = " / ".join(names[key] for key in checking or targets) or "Codex"
+        text = tr("Checking Codex…" if checking else "Recheck Codex compatibility").replace("Codex", label)
+        for button in (self.recheck_button, self.recheck_dashboard_button):
+            button.setEnabled(bool(targets) and not self.active_operations and self.controller.persistence_error is None)
+            button.setText(text)
+        if checking:
+            status = tr("Checking usage and models. Allow about 30 seconds. No model request is sent.")
+        elif not targets:
+            status = tr("Codex is not detected. Install and open Codex, then reopen UsageLoop.")
+        elif self._needs_recheck(targets[0]) or targets[0] not in self.controller.settings.compatible_runtime_identities:
+            status = "\n".join(
+                names[key] + " · " + tr(self.controller.states[key].detail).replace("Codex", names[key])
+                for key in targets
+            )
+            self.compatibility_status.setText(status)
+            return
+        else:
+            status = tr("Compatibility confirmed. Your saved schedule and safety checks still apply.")
+        self.compatibility_status.setText(label + " · " + status)
+
     def refresh_clock(self, *, now: float | None = None) -> None:
         current = time.time() if now is None else now
         enabled = self.controller.settings.automation_enabled
@@ -1426,6 +1470,7 @@ class MainWindow(QMainWindow):
         ]
         self.schedule_card.sync_status.setVisible(bool(sync_feedback))
         self.schedule_card.sync_status.setText("\n".join(sync_feedback))
+        self._refresh_recheck()
         codex = self.controller.states.get("codex")
         focus_id = self._schedule_focus_provider_id()
         focus_state = self.controller.states.get(focus_id) if focus_id is not None else codex
@@ -1442,26 +1487,6 @@ class MainWindow(QMainWindow):
                 self.controller.settings, codex, now=current,
                 checking=self.active_operations.get("codex") == "probe",
                 persistence_error=self.controller.persistence_error,
-            )
-            checking = self.active_operations.get("codex") == "probe"
-            needs_check = (
-                not codex.automation_supported
-                or self.controller.settings.compatible_runtime_identities.get("codex") != codex.runtime_identity
-            )
-            self.recheck_dashboard_button.setVisible(
-                codex.installed and needs_check
-                and "codex" in self.controller.settings.checked_runtime_identities
-            )
-            for button in (self.recheck_button, self.recheck_dashboard_button):
-                button.setEnabled(codex.installed and not self.active_operations and self.controller.persistence_error is None)
-                button.setText(tr("Checking Codex…" if checking else "Recheck Codex compatibility"))
-            self.compatibility_status.setText(
-                tr("Checking usage and models. Allow about 30 seconds. No model request is sent."
-                if checking else
-                "Codex is not detected. Install and open Codex, then reopen UsageLoop."
-                if not codex.installed else
-                codex.detail if needs_check else
-                "Compatibility confirmed. Your saved schedule and safety checks still apply.")
             )
             schedule_state = focus_state if focus_state is not None else codex
             schedule_operational = focus_operational if focus_operational is not None else operational
@@ -1900,9 +1925,9 @@ class MainWindow(QMainWindow):
         self.controller.apply_local_states(detections)
         current = time.time() if self._evaluation_time is None else self._evaluation_time
         if explicit:
-            state = self.controller.states.get("codex")
-            if state is not None and state.installed and self.controller.persistence_error is None:
-                self._start_operation("codex", "probe")
+            for provider_id in self._recheck_targets():
+                if self.controller.persistence_error is None:
+                    self._start_operation(provider_id, "probe")
         else:
             self._evaluate_verified_automation(now=current)
             self._maybe_refresh_usage()
@@ -2019,7 +2044,7 @@ class MainWindow(QMainWindow):
             return
         state = self.controller.states[provider_id]
         pending = replace(state, status="Checking" if action == "probe" else "Starting",
-                          detail="Checking Codex safely.")
+                          detail="Checking Antigravity safely." if provider_id == "agy" else "Checking Codex safely.")
         saved = self.controller.update_provider_state(
             pending
         )
@@ -2089,8 +2114,13 @@ class MainWindow(QMainWindow):
                 # it so a sliding placeholder cannot remain cached as active.
                 self.controller.apply_local_states({provider_id: detected})
             if saved and result.compatible and notified:
-                self.notification_requested.emit(tr("Codex connection restored"),
-                    tr("UsageLoop can follow the saved schedule again. Safety checks still apply."))
+                restored_title = tr("Codex connection restored")
+                if provider_id == "agy":
+                    restored_title = restored_title.replace("Codex", "Antigravity")
+                self.notification_requested.emit(
+                    restored_title,
+                    tr("UsageLoop can follow the saved schedule again. Safety checks still apply."),
+                )
             elif saved and not result.compatible and self.controller.states[provider_id].compatibility_next_retry_at is None:
                 self._notify_compatibility(provider_id, tr("Codex connection needs attention"),
                     tr("Automatic starts are paused. Recheck Codex when ready."), kind="terminal")
@@ -2188,6 +2218,9 @@ class MainWindow(QMainWindow):
 
     def _notify_compatibility(self, provider_id: str, title: str, message: str, *, kind: str) -> None:
         if self.controller.mark_compatibility_notified(provider_id, kind=kind):
+            if provider_id == "agy":
+                title = title.replace("Codex", "Antigravity")
+                message = message.replace("Codex", "Antigravity")
             self.notification_requested.emit(title, message)
 
     def _automation_toggled(self, enabled: bool) -> None:

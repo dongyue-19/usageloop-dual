@@ -5,9 +5,20 @@ $venvPath = Join-Path $repoRoot '.venv'
 
 $pythonCommand = $null
 if (Get-Command py -ErrorAction SilentlyContinue) {
-    foreach ($version in @('3.12', '3.13', '3.11', '3.14')) {
-        & py "-$version" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' *> $null
-        if ($LASTEXITCODE -eq 0) {
+    foreach ($version in @('3.12', '3.13', '3.14', '3.11')) {
+        $previousErrorAction = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & py "-$version" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' *> $null
+            $probeExitCode = $LASTEXITCODE
+        }
+        catch {
+            $probeExitCode = 1
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
+        if ($probeExitCode -eq 0) {
             $pythonCommand = @('py', "-$version")
             break
         }

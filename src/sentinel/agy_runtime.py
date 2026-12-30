@@ -9,7 +9,6 @@ import uuid
 from typing import Callable
 
 from .agy import (
-    AGY_MODEL,
     AgyAuthenticationError,
     AgyError,
     AgyHeadlessRunner,
@@ -19,11 +18,14 @@ from .agy import (
     AgyRuntime,
     AgyTriggerOutput,
     AgyUsageReport,
-    discover_runtime,
+    agy_model_effort,
+    check_plan_billing_safety,
+    find_agy_executable,
     group_to_snapshot,
     list_models,
+    read_runtime,
     read_usage,
-    require_fixed_model,
+    select_trigger_model,
 )
 from .agy_activity import read_agy_activity
 from .app_state import ProviderViewState
@@ -150,7 +152,13 @@ def _state_from_error(
         "agy_not_found": "Antigravity CLI (agy) was not found.",
         "agy_version_unsupported": str(exc),
         "agy_authentication_required": "Antigravity CLI authentication is required. Run `agy` in a terminal and sign in.",
-        "agy_model_unavailable": f"{AGY_MODEL} is not available; automatic wake is paused.",
+        "agy_byok_active": (
+            "Antigravity CLI is configured for API key or cloud ADC billing (BYOK/ADC), "
+            "so automatic plan window starts are paused."
+        ),
+        "agy_model_unavailable": (
+            "No supported lightweight Antigravity Gemini model is available; automatic wake is paused."
+        ),
         "agy_usage_unavailable": "Antigravity usage could not be read safely.",
         "agy_protocol_unsupported": "Antigravity usage JSON has an unsupported structure.",
     }.get(category, "Antigravity provider check failed safely.")
@@ -165,6 +173,14 @@ def _state_from_error(
         runtime_version=runtime_version,
     )
 
+def _executable_stat_key(executable: Path) -> tuple[Path, int, int] | None:
+    try:
+        stat = executable.stat()
+    except OSError:
+        return None
+    return (executable, stat.st_size, stat.st_mtime_ns)
+
+
 class AgyProvider:
     provider_id = PROVIDER_ID
     display_name = DISPLAY_NAME
@@ -177,6 +193,9 @@ class AgyProvider:
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
         runner: "AgyOperationRunner | None" = None,
+        executable_finder: Callable[[], Path | None] = find_agy_executable,
+        runtime_reader: Callable[..., AgyRuntime] = read_runtime,
+        gemini_root: Path | None = None,
     ):
         self.history = history
         self.workspace_root = workspace_root or history.path.parent / "trigger-workspace" / "agy"
@@ -185,18 +204,31 @@ class AgyProvider:
         self._sleep = sleep
         self.last_stream = None
         self._runner = runner
+        self._executable_finder = executable_finder
+        self._runtime_reader = runtime_reader
+        self._gemini_root = gemini_root
         self._runtime: AgyRuntime | None = None
+        self._runtime_stat: tuple[Path, int, int] | None = None
         self._runtime_failure: Exception | None = None
 
     def _detect_runtime(self) -> AgyRuntime | None:
-        if self._runtime is not None:
-            return self._runtime
-        if self._runtime_failure is not None:
+        executable = self._executable_finder()
+        if executable is None:
+            self._runtime = None
+            self._runtime_stat = None
+            self._runtime_failure = AgyNotFoundError()
             return None
+        stat_key = _executable_stat_key(executable)
+        if self._runtime is not None and stat_key is not None and self._runtime_stat == stat_key:
+            return self._runtime
         try:
-            self._runtime = discover_runtime(cwd=self.workspace_root.parent)
+            self._runtime = self._runtime_reader(executable, cwd=self.workspace_root.parent)
+            self._runtime_stat = stat_key
+            self._runtime_failure = None
             return self._runtime
         except (AgyError, OSError) as exc:
+            self._runtime = None
+            self._runtime_stat = None
             self._runtime_failure = exc
             return None
 
@@ -233,11 +265,16 @@ class AgyProvider:
         if runtime is None:
             exc = self._runtime_failure or AgyNotFoundError()
             return CompatibilityResult(False, "Needs attention", str(exc), "unavailable", failure_category=_safe_error_category(exc))
+        stage = "billing_safety"
         try:
+            check_plan_billing_safety(gemini_root=self._gemini_root)
+            stage = "model_catalog"
             models = list_models(runtime, cwd=self.workspace_root.parent)
-            require_fixed_model(models)
+            select_trigger_model(models)
+            stage = "quota_read"
             runner = self._operation_runner(runtime)
             observations = runner.collect(count=4)
+            stage = "quota_evidence"
             report = observations[-1]
             classification = classify([_group_snapshot(item) for item in observations])
             state = _state_from_snapshot(
@@ -259,6 +296,7 @@ class AgyProvider:
             return CompatibilityResult(
                 False, "Needs attention", str(exc), runtime.identity,
                 failure_category=_safe_error_category(exc),
+                failure_stage=stage,
             )
 
     def run_action(self, mode: str, *, current_state: ProviderViewState | None = None):
@@ -270,11 +308,10 @@ class AgyProvider:
                 _state_from_error(False, None, None, exc),
                 False,
             )
-        runner = self._operation_runner(runtime)
-        result = runner.run(mode)
-        if current_state is not None and result.state.runtime_identity == runtime.identity:
-            result = replace(result, state=replace(result.state, runtime_version=runtime.version))
-        return result
+        expected = current_state.runtime_identity if current_state is not None else runtime.identity
+        if runtime.identity != expected:
+            return _runtime_changed(expected)
+        return self._operation_runner(runtime).run(mode, expected_identity=expected)
 
     def read_usage_snapshot(self, runtime_identity: str) -> MonitoringSnapshot:
         runtime = self._detect_runtime()
@@ -328,7 +365,7 @@ class AgyProvider:
         if self._runner is None or self._runner.runtime != runtime:
             self._runner = AgyOperationRunner(
                 runtime, self.history, self.workspace_root,
-                clock=self._clock, sleep=self._sleep,
+                clock=self._clock, sleep=self._sleep, gemini_root=self._gemini_root,
             )
         return self._runner
 
@@ -345,6 +382,19 @@ class AgyProvider:
             "failed_guarded": "AGY start not verified; no retry",
         }.get(attempts[-1].state)
 
+
+def _runtime_changed(identity: str | None) -> ProviderOperationResult:
+    detail = "Antigravity CLI changed. Recheck compatibility before starting a window."
+    state = ProviderViewState(
+        PROVIDER_ID, DISPLAY_NAME, True, False, "Needs attention", detail, runtime_identity=identity,
+    )
+    failure = CompatibilityResult(
+        False, state.status, detail, identity or "unavailable",
+        failure_category="agy_runtime_changed", failure_stage="connect",
+    )
+    return ProviderOperationResult("PREFLIGHT_FAILED", state, False, preflight_failure=failure)
+
+
 class AgyOperationRunner:
     def __init__(
         self,
@@ -354,12 +404,14 @@ class AgyOperationRunner:
         *,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
+        gemini_root: Path | None = None,
     ):
         self.runtime = runtime
         self.history = history
         self.workspace_root = workspace_root
         self._clock = clock
         self._sleep = sleep
+        self._gemini_root = gemini_root
 
     def collect(self, *, count: int = 4) -> list[AgyUsageReport]:
         reports: list[AgyUsageReport] = []
@@ -374,16 +426,33 @@ class AgyOperationRunner:
             self.history.record_observation(snapshot, classification, self.runtime.version)
         return reports
 
-    def run(self, mode: str) -> ProviderOperationResult:
+    def run(self, mode: str, *, expected_identity: str | None = None) -> ProviderOperationResult:
+        if expected_identity is None:
+            expected_identity = self.runtime.identity
         if mode not in {"bootstrap", "rollover"}:
             raise ValueError("Unsupported Antigravity action.")
+        stage = "billing_safety"
         try:
+            check_plan_billing_safety(gemini_root=self._gemini_root)
+            stage = "model_catalog"
             models = list_models(self.runtime, cwd=self.workspace_root.parent)
-            require_fixed_model(models)
+            selected_model = select_trigger_model(models)
+            stage = "quota_read"
             preflight = self.collect(count=4)
         except (AgyError, OSError, HistoryStateError) as exc:
+            category = _safe_error_category(exc)
             state = _state_from_error(True, self.runtime.identity, self.runtime.version, exc)
-            return ProviderOperationResult("PREFLIGHT_FAILED", state, False)
+            failure = CompatibilityResult(
+                False,
+                "Needs attention",
+                state.detail,
+                self.runtime.identity,
+                failure_category=category,
+                failure_stage=stage,
+            )
+            return ProviderOperationResult(
+                "PREFLIGHT_FAILED", state, False, preflight_failure=failure
+            )
         latest = preflight[-1]
         group = latest.gemini
         classification = classify([_group_snapshot(item) for item in preflight])
@@ -417,6 +486,10 @@ class AgyOperationRunner:
             idempotency_key = f"agy:gemini:bootstrap:{uuid.uuid4().hex}"
 
         with self.history.trigger_reservation_guard():
+            # The four quota samples can span a CLI update. Never reserve a
+            # start for an executable that did not pass the scheduled check.
+            if self.runtime.identity != expected_identity:
+                return _runtime_changed(expected_identity)
             blocking = self._blocking_attempt(idempotency_key, mode, latest.observed_at)
             if blocking is not None:
                 return ProviderOperationResult(
@@ -427,22 +500,25 @@ class AgyOperationRunner:
                 mode=mode,
                 idempotency_key=idempotency_key,
                 boundary_reset_at=boundary,
-                model=AGY_MODEL,
-                reasoning_effort="medium",
+                model=selected_model.model_id,
+                reasoning_effort=agy_model_effort(selected_model.model_id),
                 now=latest.observed_at,
             )
             launch_recorded = False
 
             def mark_starting() -> None:
                 nonlocal launch_recorded
+                if self.runtime.identity != expected_identity:
+                    raise AgyError("agy_runtime_changed", "Antigravity CLI changed before launch.")
                 self.history.transition_trigger(attempt.attempt_id, "launch_attempted", now=latest.observed_at)
                 launch_recorded = True
 
             trigger = AgyHeadlessRunner(
                 self.runtime,
                 self.workspace_root / "current",
-                model=AGY_MODEL,
+                model=selected_model.model_id,
                 clock=self._clock,
+                gemini_root=self._gemini_root,
             )
             trigger_result = trigger.run(on_request_starting=mark_starting)
             self.last_stream = trigger_result.stream
@@ -456,6 +532,8 @@ class AgyOperationRunner:
                 observed_state="UNKNOWN",
                 now=latest.observed_at,
             )
+            if self.runtime.identity != expected_identity:
+                return _runtime_changed(expected_identity)
             return ProviderOperationResult("TRIGGER_NOT_SENT", state, False)
 
         self.history.transition_trigger(

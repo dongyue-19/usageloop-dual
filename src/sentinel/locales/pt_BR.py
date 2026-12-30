@@ -36,7 +36,7 @@ MESSAGES = {
     "A request may have reached {0}. No confirmed reset was saved; this attempt will not be retried.": "A solicitação pode ter chegado ao {0}. Nenhuma reposição confirmada foi salva e a tentativa não será repetida.",
     "{0} confirmed a running five-hour reset clock after this start.": "{0} confirmou uma janela ativa de cinco horas após este início.",
     "Wake Antigravity Gemini windows": "Ativar janelas do Antigravity Gemini",
-    "Uses gemini-4-hydrogen-medium only. Other Antigravity models are disabled.": "Usa apenas gemini-4-hydrogen-medium. Os outros modelos do Antigravity estão desativados.",
+    "Uses lightweight Antigravity Gemini models only. Higher-cost models and API key billing are skipped.": "Usa apenas modelos leves do Antigravity Gemini. Modelos de maior custo e cobrança por chave de API são ignorados.",
     "Antigravity automatic starts": "Inícios automáticos do Antigravity",
     "Turn Antigravity Gemini automatic starts on or off": "Ativa ou desativa os inícios automáticos do Antigravity Gemini",
     "Codex totals can arrive late or change after a check.": "Os totais do Codex podem demorar ou mudar após uma consulta.",

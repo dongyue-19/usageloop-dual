@@ -124,12 +124,38 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(c.states["codex"].compatibility_next_retry_at)
         self.assertEqual("WAIT", c.decisions(now=later + 2)["codex"].action)
 
+    def test_turning_off_one_provider_does_not_cancel_the_other_providers_retry(self):
+        agy = StaticProvider(ProviderViewState.waiting(
+            "agy", "Antigravity Gemini", installed=True, runtime_identity="agy:1"
+        ))
+        agy.provider_id = "agy"
+        controller = ApplicationController([self.provider, agy], self.store, error_history=self.history)
+        controller.start()
+        self.assertTrue(controller.set_automation_enabled(True))
+        self.assertTrue(controller.set_agy_automation_enabled(True))
+        self.assertTrue(controller.apply_compatibility("codex", self.failure(), now=100))
+        self.assertTrue(controller.apply_compatibility(
+            "agy", self.failure("agy_usage_unavailable", "agy:1"), now=100
+        ))
+        self.assertEqual(160, controller.states["codex"].compatibility_next_retry_at)
+        self.assertEqual(160, controller.states["agy"].compatibility_next_retry_at)
+
+        self.assertTrue(controller.set_automation_enabled(False))
+        self.assertIsNone(controller.states["codex"].compatibility_next_retry_at)
+        self.assertEqual(160, controller.states["agy"].compatibility_next_retry_at)
+        self.assertEqual("PROBE", controller.decisions(now=160)["agy"].action)
+
     def test_only_quota_backend_errors_receive_bounded_pre_send_retries(self):
         for category, stage, origin, expect_retry in (
             ("rate_limits_unavailable", "quota_read", "pre_send", True),
             ("rate_limits_unavailable", "quota_read", None, True),
             ("rate_limits_unavailable", None, "pre_send", False),
             ("rate_limits_unavailable", "quota_read", "unknown_start", False),
+            ("agy_usage_unavailable", "quota_read", "pre_send", True),
+            ("agy_usage_unavailable", "model_catalog", "pre_send", True),
+            ("agy_usage_unavailable", "quota_read", "unknown_start", False),
+            ("agy_byok_active", "billing_safety", "pre_send", False),
+            ("agy_authentication_required", "quota_read", "pre_send", False),
             ("authentication_unavailable", "quota_read", "pre_send", False),
             ("protocol_unsupported", "quota_read", "pre_send", False),
         ):
