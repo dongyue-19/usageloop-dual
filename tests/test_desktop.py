@@ -1568,15 +1568,16 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(published.github_url, open_url.call_args.args[0].toString())
 
     def test_local_about_omits_links_to_unpublished_product(self):
-        window, _provider = self.make_window(
-            ProviderViewState.waiting("codex", "Codex", installed=True)
-        )
+        with patch("sentinel.desktop.PRODUCT", replace(PRODUCT, github_owner=None)):
+            window, _provider = self.make_window(
+                ProviderViewState.waiting("codex", "Codex", installed=True)
+            )
         self.assertEqual({}, window.about_link_buttons)
         self.assertIn("This local build has no release channel.",
                       [label.text() for label in window.pages.widget(window.ABOUT_PAGE).findChildren(QLabel)])
 
     def test_about_opens_the_two_centralized_feedback_forms(self):
-        published = replace(PRODUCT, github_owner="fixture-owner")
+        published = replace(PRODUCT, github_owner="fixture-owner", issues_enabled=True)
         with patch("sentinel.desktop.PRODUCT", published):
             window, _provider = self.make_window(
                 ProviderViewState.waiting("codex", "Codex", installed=True)

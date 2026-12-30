@@ -22,6 +22,7 @@ class ProductMetadata:
     legacy_install_folder: str
     publisher: str
     app_id: str
+    issues_enabled: bool = True
 
     @property
     def github_url(self) -> str:
@@ -35,7 +36,7 @@ class ProductMetadata:
 
     @property
     def issues_url(self) -> str:
-        return f"{self.github_url}/issues" if self.github_url else ""
+        return f"{self.github_url}/issues" if self.github_url and self.issues_enabled else ""
 
     @property
     def bug_report_url(self) -> str:
@@ -100,12 +101,13 @@ class ProductMetadata:
         return data
 
 
-# This source fork has a separate identity and has no published release channel.
+# Dual publishes its own installers independently of upstream UsageLoop.
 PRODUCT = ProductMetadata(
     display_name="UsageLoop Dual",
     tagline="Keep Codex and Antigravity windows ready.",
-    version="0.1.0",
-    github_owner=None,
+    version="0.2.0",
+    github_owner="dongyue-19",
+    issues_enabled=False,
     github_repo="usageloop-dual",
     executable_name="UsageLoopDual.exe",
     icon_filename="usageloop.ico",

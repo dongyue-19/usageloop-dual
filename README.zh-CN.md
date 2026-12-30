@@ -1,6 +1,10 @@
 # UsageLoop
 
-## UsageLoop Dual 0.1.0 预览
+## UsageLoop Dual 0.2.0
+
+**[下载 UsageLoop Dual（Windows x64）](https://github.com/dongyue-19/usageloop-dual/releases/latest/download/UsageLoopDual-Setup.exe)** · [SHA-256 校验文件](https://github.com/dongyue-19/usageloop-dual/releases/latest/download/UsageLoopDual-Setup.exe.sha256) · [发布说明](https://github.com/dongyue-19/usageloop-dual/releases/latest)
+
+安装包未签名，仅为当前 Windows 用户安装。升级前请先从系统托盘退出正在运行的 Dual。Dual 与上游 UsageLoop 使用独立的安装目录。
 
 Dual 在同一界面显示 Codex 和 Antigravity Gemini 的用量、5 小时窗口和共享计划。两路自动启动可以独立开关，合并进度条显示最早的已验证重置时间。
 
@@ -15,7 +19,7 @@ Dual 在同一界面显示 Codex 和 Antigravity Gemini 的用量、5 小时窗�
 .\.venv\Scripts\pythonw.exe -m sentinel.app
 ```
 
-Dual 的配置和运行记录存放在 `%LOCALAPPDATA%\UsageLoopDual`。Dual 暂无公开发布的 Windows 安装包。
+Dual 的配置和运行记录存放在 `%LOCALAPPDATA%\UsageLoopDual`。
 
 ## 上游 UsageLoop 参考
 

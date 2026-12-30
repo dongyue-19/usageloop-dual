@@ -202,7 +202,8 @@ class UpdateParsingTests(unittest.TestCase):
 class GitHubReleaseUpdaterTests(unittest.TestCase):
     def test_unpublished_product_does_not_request_an_upstream_release(self) -> None:
         opener = mock.Mock(side_effect=AssertionError("An unpublished build must not use the network"))
-        result = GitHubReleaseUpdater(opener=opener).check()
+        local = replace(PRODUCT, github_owner=None)
+        result = GitHubReleaseUpdater(product=local, opener=opener).check()
         self.assertEqual(UpdateCheckResult("no_channel"), result)
         opener.assert_not_called()
 

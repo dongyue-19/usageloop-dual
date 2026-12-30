@@ -25,7 +25,7 @@ class IssueFormTests(unittest.TestCase):
     def test_feedback_urls_are_centralized_and_open_the_expected_forms(self) -> None:
         self.assertEqual("", PRODUCT.bug_report_url)
         self.assertEqual("", PRODUCT.feature_request_url)
-        published = replace(PRODUCT, github_owner="fixture-owner")
+        published = replace(PRODUCT, github_owner="fixture-owner", issues_enabled=True)
         self.assertEqual(
             "https://github.com/fixture-owner/usageloop-dual/issues/new?template=bug_report.yml",
             published.bug_report_url,

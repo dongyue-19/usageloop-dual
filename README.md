@@ -1,6 +1,10 @@
 # UsageLoop
 
-## UsageLoop Dual 0.1.0 preview
+## UsageLoop Dual 0.2.0
+
+**[Download UsageLoop Dual for Windows x64](https://github.com/dongyue-19/usageloop-dual/releases/latest/download/UsageLoopDual-Setup.exe)** · [SHA-256](https://github.com/dongyue-19/usageloop-dual/releases/latest/download/UsageLoopDual-Setup.exe.sha256) · [Release notes](https://github.com/dongyue-19/usageloop-dual/releases/latest) · [简体中文](README.zh-CN.md)
+
+The installer is unsigned and installs for the current user. Quit any running copy of Dual from the tray before upgrading. Dual uses a separate install folder from upstream UsageLoop.
 
 A Windows-first extension for Codex and Antigravity Gemini. The dashboard shows both providers, the earliest verified five-hour reset, and the shared schedule. Each provider has a separate automatic-start switch. **Refresh all usage** reads the two providers independently.
 
@@ -8,14 +12,14 @@ In **Run history**, open **Antigravity → View Antigravity activity** for 7- or
 
 ![UsageLoop Dual overview in Simplified Chinese using sample data](docs/screenshots/dual/overview-zh-CN.png)
 
-Run the preview from a Windows source checkout with Python 3.11 or later.
+Run directly from a Windows source checkout with Python 3.11 or later.
 
 ```powershell
 .\scripts\setup.ps1
 .\.venv\Scripts\pythonw.exe -m sentinel.app
 ```
 
-Dual stores its Windows settings and run history under `%LOCALAPPDATA%\UsageLoopDual`. Windows startup uses the source checkout's virtual environment for source builds and `UsageLoopDual.exe` for packaged builds. No Windows installer has been published for Dual.
+Dual stores its Windows settings and run history under `%LOCALAPPDATA%\UsageLoopDual`. Windows startup uses the source checkout's virtual environment for source builds and `UsageLoopDual.exe` for packaged builds.
 
 ## Upstream UsageLoop reference
 

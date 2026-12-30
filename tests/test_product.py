@@ -16,10 +16,14 @@ class ProductMetadataTests(unittest.TestCase):
         self.assertEqual("UsageLoopDual", PRODUCT.dist_folder_name)
 
     def test_release_lookup_requires_a_configured_repository_owner(self) -> None:
-        self.assertIsNone(PRODUCT.github_owner)
+        self.assertEqual("dongyue-19", PRODUCT.github_owner)
         self.assertEqual("usageloop-dual", PRODUCT.github_repo)
-        self.assertEqual("", PRODUCT.release_api_url)
-        self.assertEqual("", PRODUCT.releases_url)
+        self.assertEqual("https://api.github.com/repos/dongyue-19/usageloop-dual/releases/latest",
+                         PRODUCT.release_api_url)
+        self.assertEqual("https://github.com/dongyue-19/usageloop-dual/releases/latest", PRODUCT.releases_url)
+        local = replace(PRODUCT, github_owner=None)
+        self.assertEqual("", local.release_api_url)
+        self.assertEqual("", local.releases_url)
         published = replace(PRODUCT, github_owner="fixture-owner")
         self.assertEqual(
             "https://api.github.com/repos/fixture-owner/usageloop-dual/releases/latest",
@@ -198,7 +202,11 @@ class ProductMetadataTests(unittest.TestCase):
         self.assertIn(f"UsageLoop Dual {PRODUCT.version}", readme)
         self.assertIn("-m sentinel.app", readme)
         self.assertIn("Refresh all usage", readme)
-        self.assertIn("No Windows installer has been published for Dual", readme)
+        for filename in ("README.md", "README.zh-CN.md"):
+            text = (root / filename).read_text(encoding="utf-8")
+            self.assertIn(f"UsageLoop Dual {PRODUCT.version}", text)
+            for asset in (PRODUCT.installer_filename, PRODUCT.checksum_filename):
+                self.assertIn(f"({PRODUCT.releases_url}/download/{asset})", text)
         historical = "docs/screenshots/1.5.3/dashboard.png"
         self.assertIn(historical, readme)
         self.assertTrue((root / historical).is_file())
@@ -231,7 +239,7 @@ class ProductMetadataTests(unittest.TestCase):
         self.assertIn("Keep your Codex windows rolling", hero)
         self.assertIn("screenshots/1.5.3/dashboard.png", hero)
         self.assertIn(f"UsageLoop Dual {PRODUCT.version}", index)
-        self.assertIn("Downloads on this page are for upstream UsageLoop", index)
+        self.assertIn("Downloads below are for upstream UsageLoop", index)
         self.assertIn('href="#download"', hero)
         self.assertIn('id="usage-snapshot"', index)
         self.assertLess(index.index('id="download"'), index.index('id="weekly"'))
