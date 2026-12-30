@@ -1613,6 +1613,37 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(20, window.controller.states["codex"].weekly_used_percent)
         self.assertIn("Sync complete", window.provider_cards["codex"].sync_status.text())
 
+    def test_antigravity_recheck_names_and_probes_only_the_failed_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            codex = FakeProvider(ProviderViewState.waiting(
+                "codex", "Codex", installed=True, runtime_identity="runtime:1",
+            ))
+            agy = FakeProvider(ProviderViewState.waiting(
+                "agy", "Antigravity", installed=True, runtime_identity="agy:1",
+            ))
+            controller = ApplicationController([codex, agy], AppStateStore(Path(directory) / "state.json"))
+            controller.start()
+            controller.apply_compatibility("codex", CompatibilityResult(True, "Waiting", "OK", "runtime:1"))
+            controller.apply_compatibility("agy", CompatibilityResult(
+                False, "Needs attention", "Antigravity unavailable.", "agy:1",
+            ))
+            window = MainWindow(controller, controller.providers, FakeStartup(), confirm_enable=lambda: True)
+            self.addCleanup(window.close)
+            window.thread_pool = FakeThreadPool()
+            window.refresh_clock()
+            self.assertFalse(window.recheck_dashboard_button.isHidden())
+            self.assertIn("Antigravity", window.recheck_dashboard_button.text())
+            self.assertIn("Antigravity", window.compatibility_status.text())
+            window.recheck_dashboard_button.click()
+            window.thread_pool.run_next()
+            self.assertEqual({"agy": "probe"}, window.active_operations)
+            self.assertIn("Checking Antigravity", window.recheck_button.text())
+            self.assertIn("Antigravity", window.compatibility_status.text())
+            with patch.object(agy, "probe", return_value=CompatibilityResult(True, "Waiting", "OK", "agy:1")):
+                window.thread_pool.run_next()
+            self.assertTrue(window.recheck_dashboard_button.isHidden())
+            self.assertEqual(0, codex.probe_calls + codex.action_calls + agy.action_calls)
+
     def test_explicit_recheck_recovers_failed_compatibility_without_a_turn(self):
         state = ProviderViewState(
             "codex", "Codex", True, False, "Needs attention", "Transient failure.",

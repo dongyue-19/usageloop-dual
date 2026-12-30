@@ -234,6 +234,18 @@ def _sanitized_child_env(env: Mapping[str, str] | None = None) -> dict[str, str]
     return child_env
 
 
+def _read_billing_settings(path: Path) -> dict[str, Any]:
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise AgyBillingModeError(f"Unable to verify Antigravity {path.name}.") from exc
+    if not isinstance(settings, dict):
+        raise AgyBillingModeError(f"Unexpected format in Antigravity {path.name}.")
+    return settings
+
+
 def check_plan_billing_safety(
     *,
     env: Mapping[str, str] | None = None,
@@ -247,36 +259,19 @@ def check_plan_billing_safety(
                 f"Antigravity CLI has {key} enabled; automatic plan window starts are paused."
             )
     root = gemini_root or (Path.home() / ".gemini")
-    cli_settings_path = root / "antigravity-cli" / "settings.json"
-    if cli_settings_path.exists():
-        try:
-            cli_settings = json.loads(cli_settings_path.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise AgyBillingModeError(
-                "Antigravity CLI settings.json could not be verified safely before starting a window."
-            ) from exc
-        if not isinstance(cli_settings, dict):
-            raise AgyBillingModeError(
-                "Antigravity CLI settings.json has an unexpected format; automatic plan window starts are paused."
-            )
-        model_provider = cli_settings.get("modelProvider")
-        if isinstance(model_provider, str) and model_provider.strip():
-            raise AgyBillingModeError(
-                f"Antigravity CLI modelProvider is set to '{model_provider.strip()}' (BYOK mode); "
-                "automatic plan window starts are paused to avoid API charges."
-            )
-    app_config_path = root / "config" / "config.json"
-    if app_config_path.exists():
-        try:
-            app_config = json.loads(app_config_path.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            app_config = None
-        if isinstance(app_config, dict):
-            user_settings = app_config.get("userSettings")
-            if isinstance(user_settings, dict) and user_settings.get("enableAdc") is True:
-                raise AgyBillingModeError(
-                    "Antigravity ADC authentication is enabled in config.json; automatic plan window starts are paused."
-                )
+    cli_settings = _read_billing_settings(root / "antigravity-cli" / "settings.json")
+    model_provider = cli_settings.get("modelProvider", "")
+    if not isinstance(model_provider, str) or model_provider.strip():
+        raise AgyBillingModeError(
+            "Cannot confirm plan billing from modelProvider in Antigravity settings.json."
+        )
+
+    app_config = _read_billing_settings(root / "config" / "config.json")
+    user_settings = app_config.get("userSettings", {})
+    if not isinstance(user_settings, dict) or user_settings.get("enableAdc", False) is not False:
+        raise AgyBillingModeError(
+            "Cannot confirm that Antigravity ADC authentication is disabled in config.json."
+        )
 
 
 def _bounded_run(

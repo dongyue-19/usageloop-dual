@@ -1352,6 +1352,48 @@ class MainWindow(QMainWindow):
         self.show_page(2)
         self.update_panel.start_model_support_check()
 
+    def _needs_recheck(self, provider_id: str) -> bool:
+        state = self.controller.states[provider_id]
+        settings = self.controller.settings
+        return state.installed and (
+            not state.automation_supported
+            or (provider_id in settings.checked_runtime_identities
+                and settings.compatible_runtime_identities.get(provider_id) != state.runtime_identity)
+        )
+
+    def _recheck_targets(self) -> list[str]:
+        states = self.controller.states
+        installed = [key for key in ("codex", "agy") if key in states and states[key].installed]
+        return [key for key in installed if self._needs_recheck(key)] or installed[:1]
+
+    def _refresh_recheck(self) -> None:
+        targets = self._recheck_targets()
+        checking = [key for key, action in self.active_operations.items() if action == "probe"]
+        self.recheck_dashboard_button.setVisible(any(
+            self._needs_recheck(key) and key in self.controller.settings.checked_runtime_identities
+            for key in targets
+        ))
+        names = {"codex": "Codex", "agy": "Antigravity"}
+        label = " / ".join(names[key] for key in checking or targets) or "Codex"
+        text = tr("Checking Codex…" if checking else "Recheck Codex compatibility").replace("Codex", label)
+        for button in (self.recheck_button, self.recheck_dashboard_button):
+            button.setEnabled(bool(targets) and not self.active_operations and self.controller.persistence_error is None)
+            button.setText(text)
+        if checking:
+            status = tr("Checking usage and models. Allow about 30 seconds. No model request is sent.")
+        elif not targets:
+            status = tr("Codex is not detected. Install and open Codex, then reopen UsageLoop.")
+        elif self._needs_recheck(targets[0]) or targets[0] not in self.controller.settings.compatible_runtime_identities:
+            status = "\n".join(
+                names[key] + " · " + tr(self.controller.states[key].detail).replace("Codex", names[key])
+                for key in targets
+            )
+            self.compatibility_status.setText(status)
+            return
+        else:
+            status = tr("Compatibility confirmed. Your saved schedule and safety checks still apply.")
+        self.compatibility_status.setText(label + " · " + status)
+
     def refresh_clock(self, *, now: float | None = None) -> None:
         current = time.time() if now is None else now
         enabled = self.controller.settings.automation_enabled
@@ -1428,6 +1470,7 @@ class MainWindow(QMainWindow):
         ]
         self.schedule_card.sync_status.setVisible(bool(sync_feedback))
         self.schedule_card.sync_status.setText("\n".join(sync_feedback))
+        self._refresh_recheck()
         codex = self.controller.states.get("codex")
         focus_id = self._schedule_focus_provider_id()
         focus_state = self.controller.states.get(focus_id) if focus_id is not None else codex
@@ -1444,40 +1487,6 @@ class MainWindow(QMainWindow):
                 self.controller.settings, codex, now=current,
                 checking=self.active_operations.get("codex") == "probe",
                 persistence_error=self.controller.persistence_error,
-            )
-            checking = self.active_operations.get("codex") == "probe"
-            agy = self.controller.states.get("agy")
-            agy_needs_check = (
-                agy is not None
-                and agy.installed
-                and "agy" in self.controller.settings.checked_runtime_identities
-                and (
-                    not agy.automation_supported
-                    or self.controller.settings.compatible_runtime_identities.get("agy") != agy.runtime_identity
-                )
-            )
-            needs_check = (
-                not codex.automation_supported
-                or self.controller.settings.compatible_runtime_identities.get("codex") != codex.runtime_identity
-            )
-            self.recheck_dashboard_button.setVisible(
-                (
-                    codex.installed and needs_check
-                    and "codex" in self.controller.settings.checked_runtime_identities
-                )
-                or agy_needs_check
-            )
-            can_recheck = (codex.installed or (agy is not None and agy.installed))
-            for button in (self.recheck_button, self.recheck_dashboard_button):
-                button.setEnabled(can_recheck and not self.active_operations and self.controller.persistence_error is None)
-                button.setText(tr("Checking Codex…" if checking else "Recheck Codex compatibility"))
-            self.compatibility_status.setText(
-                tr("Checking usage and models. Allow about 30 seconds. No model request is sent."
-                if checking else
-                "Codex is not detected. Install and open Codex, then reopen UsageLoop."
-                if not codex.installed else
-                codex.detail if needs_check else
-                "Compatibility confirmed. Your saved schedule and safety checks still apply.")
             )
             schedule_state = focus_state if focus_state is not None else codex
             schedule_operational = focus_operational if focus_operational is not None else operational
@@ -1916,24 +1925,9 @@ class MainWindow(QMainWindow):
         self.controller.apply_local_states(detections)
         current = time.time() if self._evaluation_time is None else self._evaluation_time
         if explicit:
-            state = self.controller.states.get("codex")
-            if state is not None and state.installed and self.controller.persistence_error is None:
-                self._start_operation("codex", "probe")
-            agy_state = self.controller.states.get("agy")
-            if (
-                agy_state is not None
-                and agy_state.installed
-                and self.controller.persistence_error is None
-                and (
-                    not agy_state.automation_supported
-                    or (
-                        "agy" in self.controller.settings.checked_runtime_identities
-                        and self.controller.settings.compatible_runtime_identities.get("agy")
-                        != agy_state.runtime_identity
-                    )
-                )
-            ):
-                self._start_operation("agy", "probe")
+            for provider_id in self._recheck_targets():
+                if self.controller.persistence_error is None:
+                    self._start_operation(provider_id, "probe")
         else:
             self._evaluate_verified_automation(now=current)
             self._maybe_refresh_usage()
@@ -2050,7 +2044,7 @@ class MainWindow(QMainWindow):
             return
         state = self.controller.states[provider_id]
         pending = replace(state, status="Checking" if action == "probe" else "Starting",
-                          detail="Checking Codex safely.")
+                          detail="Checking Antigravity safely." if provider_id == "agy" else "Checking Codex safely.")
         saved = self.controller.update_provider_state(
             pending
         )

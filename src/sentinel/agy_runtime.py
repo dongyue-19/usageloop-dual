@@ -308,11 +308,10 @@ class AgyProvider:
                 _state_from_error(False, None, None, exc),
                 False,
             )
-        runner = self._operation_runner(runtime)
-        result = runner.run(mode)
-        if current_state is not None and result.state.runtime_identity == runtime.identity:
-            result = replace(result, state=replace(result.state, runtime_version=runtime.version))
-        return result
+        expected = current_state.runtime_identity if current_state is not None else runtime.identity
+        if runtime.identity != expected:
+            return _runtime_changed(expected)
+        return self._operation_runner(runtime).run(mode, expected_identity=expected)
 
     def read_usage_snapshot(self, runtime_identity: str) -> MonitoringSnapshot:
         runtime = self._detect_runtime()
@@ -383,6 +382,19 @@ class AgyProvider:
             "failed_guarded": "AGY start not verified; no retry",
         }.get(attempts[-1].state)
 
+
+def _runtime_changed(identity: str | None) -> ProviderOperationResult:
+    detail = "Antigravity CLI changed. Recheck compatibility before starting a window."
+    state = ProviderViewState(
+        PROVIDER_ID, DISPLAY_NAME, True, False, "Needs attention", detail, runtime_identity=identity,
+    )
+    failure = CompatibilityResult(
+        False, state.status, detail, identity or "unavailable",
+        failure_category="agy_runtime_changed", failure_stage="connect",
+    )
+    return ProviderOperationResult("PREFLIGHT_FAILED", state, False, preflight_failure=failure)
+
+
 class AgyOperationRunner:
     def __init__(
         self,
@@ -414,7 +426,9 @@ class AgyOperationRunner:
             self.history.record_observation(snapshot, classification, self.runtime.version)
         return reports
 
-    def run(self, mode: str) -> ProviderOperationResult:
+    def run(self, mode: str, *, expected_identity: str | None = None) -> ProviderOperationResult:
+        if expected_identity is None:
+            expected_identity = self.runtime.identity
         if mode not in {"bootstrap", "rollover"}:
             raise ValueError("Unsupported Antigravity action.")
         stage = "billing_safety"
@@ -472,6 +486,10 @@ class AgyOperationRunner:
             idempotency_key = f"agy:gemini:bootstrap:{uuid.uuid4().hex}"
 
         with self.history.trigger_reservation_guard():
+            # The four quota samples can span a CLI update. Never reserve a
+            # start for an executable that did not pass the scheduled check.
+            if self.runtime.identity != expected_identity:
+                return _runtime_changed(expected_identity)
             blocking = self._blocking_attempt(idempotency_key, mode, latest.observed_at)
             if blocking is not None:
                 return ProviderOperationResult(
@@ -490,6 +508,8 @@ class AgyOperationRunner:
 
             def mark_starting() -> None:
                 nonlocal launch_recorded
+                if self.runtime.identity != expected_identity:
+                    raise AgyError("agy_runtime_changed", "Antigravity CLI changed before launch.")
                 self.history.transition_trigger(attempt.attempt_id, "launch_attempted", now=latest.observed_at)
                 launch_recorded = True
 
@@ -512,6 +532,8 @@ class AgyOperationRunner:
                 observed_state="UNKNOWN",
                 now=latest.observed_at,
             )
+            if self.runtime.identity != expected_identity:
+                return _runtime_changed(expected_identity)
             return ProviderOperationResult("TRIGGER_NOT_SENT", state, False)
 
         self.history.transition_trigger(

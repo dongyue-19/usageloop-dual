@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from sentinel.agy import (
     AGY_MODEL,
@@ -10,6 +11,7 @@ from sentinel.agy import (
     AgyBillingModeError,
     AgyBucket,
     AgyGroupState,
+    AgyHeadlessRunner,
     AgyModel,
     AgyModelUnavailableError,
     AgyQueryError,
@@ -280,13 +282,6 @@ class AgyStreamTests(unittest.TestCase):
         self.assertNotEqual(result.terminal_outcome, "headless_success")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-from unittest.mock import patch
-from sentinel.agy import AgyHeadlessRunner
-
-
 class FakeProcess:
     returncode = 0
     def communicate(self, timeout=None):
@@ -366,6 +361,47 @@ class AgyHeadlessRunnerTests(unittest.TestCase):
         with self.assertRaises(AgyBillingModeError):
             check_plan_billing_safety(env={"AGY_ADC_AUTH": "true"}, gemini_root=Path(directory))
 
+    def test_unverifiable_settings_never_mark_or_launch_a_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = AgyHeadlessRunner(runtime(), root / "work", env={}, gemini_root=root)
+            for relative, payload in (
+                ("config/config.json", b'{"userSettings":'),
+                ("config/config.json", b'\xff'),
+                ("config/config.json", b'[]'),
+                ("config/config.json", b'{"userSettings":null}'),
+                ("config/config.json", b'{"userSettings":{"enableAdc":"true"}}'),
+                ("config/config.json", b'{"userSettings":{"enableAdc":0}}'),
+                ("config/config.json", b'{"userSettings":{"enableAdc":true}}'),
+                ("antigravity-cli/settings.json", b'{"modelProvider":[]}'),
+            ):
+                with self.subTest(relative=relative, payload=payload):
+                    path = root / relative
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_bytes(payload)
+                    starting = Mock()
+                    with patch("sentinel.agy.subprocess.Popen", return_value=FakeProcess()) as spawn:
+                        result = runner.run(on_request_starting=starting)
+                    path.unlink()
+                    starting.assert_not_called()
+                    spawn.assert_not_called()
+                    self.assertEqual("byok_billing_blocked", result.terminal_outcome)
+                    self.assertFalse(result.request_possibly_sent)
+
+    def test_missing_and_disabled_adc_are_safe_but_access_errors_block(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config" / "config.json"
+            config.parent.mkdir()
+            check_plan_billing_safety(env={}, gemini_root=root)
+            for payload in ("{}", '{"userSettings":{"enableAdc":false}}'):
+                config.write_text(payload, encoding="utf-8-sig")
+                check_plan_billing_safety(env={}, gemini_root=root)
+            config.unlink()
+            config.mkdir()  # Opening a directory as a file raises an OS error.
+            with self.assertRaises(AgyBillingModeError):
+                check_plan_billing_safety(env={}, gemini_root=root)
+
     def test_nonempty_workspace_sends_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -429,6 +465,42 @@ class AgyProviderRuntimeTests(unittest.TestCase):
             self.assertIn("1.5.31-upgraded", upgraded.runtime_identity)
             self.assertEqual(["timeout", "1.5.30", "1.5.31-upgraded"], read_calls)
 
+    def test_upgrade_before_or_during_preflight_requires_a_new_probe(self):
+        for timing in ("before", "during"):
+            with self.subTest(timing=timing), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                executable = root / "agy.exe"
+                executable.write_text("1.5.27")
+                history = SafeHistory(root / "agy.jsonl")
+                provider = AgyProvider(
+                    history=history, gemini_root=root / ".gemini", sleep=lambda _: None,
+                    executable_finder=lambda: executable,
+                    runtime_reader=lambda path, **kw: AgyRuntime(path, path.read_text(), "test"),
+                )
+                scheduled = provider.detect()
+                if timing == "before":
+                    executable.write_text("1.6.100")
+
+                def read_quota(rt, **kwargs):
+                    if timing == "during":
+                        executable.write_text("1.6.100")
+                    return parse_usage_payload(
+                        usage_payload(reset_time=None, remaining=1.0), observed_at=1800000000, runtime=rt
+                    )
+
+                with patch("sentinel.agy_runtime.list_models", return_value=(AgyModel(AGY_MODEL, "Test"),)) as models, \
+                        patch("sentinel.agy_runtime.read_usage", side_effect=read_quota), \
+                        patch("sentinel.agy.subprocess.Popen", return_value=FakeProcess()) as spawn:
+                    result = provider.run_action("bootstrap", current_state=scheduled)
+                self.assertEqual(0, spawn.call_count)
+                if timing == "before":
+                    models.assert_not_called()
+                self.assertFalse(result.request_possibly_sent)
+                self.assertEqual([], history.trigger_attempts())
+                self.assertEqual("agy_runtime_changed", result.preflight_failure.failure_category)
+                self.assertEqual(scheduled.runtime_identity, result.state.runtime_identity)
+                self.assertNotEqual(scheduled.runtime_identity, provider.detect().runtime_identity)
+
     def test_preflight_timeout_attaches_retryable_compatibility_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -450,3 +522,7 @@ class AgyProviderRuntimeTests(unittest.TestCase):
         self.assertIsNotNone(result.preflight_failure)
         self.assertEqual("agy_usage_unavailable", result.preflight_failure.failure_category)
         self.assertEqual("model_catalog", result.preflight_failure.failure_stage)
+
+
+if __name__ == "__main__":
+    unittest.main()
